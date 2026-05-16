@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { HttpsProxyAgent } from 'https-proxy-agent';
 import { Bot, InputFile, InlineKeyboard } from 'grammy';
 import { autoRetry } from '@grammyjs/auto-retry';
 import type { ChannelMessage } from '../types/channel.js';
@@ -108,7 +109,21 @@ export class TelegramChannel extends BaseChannel {
       return;
     }
 
-    const bot = new Bot(token);
+    // Proxy support: Node.js fetch doesn't respect HTTP_PROXY/HTTPS_PROXY,
+    // so we inject a proxy-aware agent into grammy's Bot client config.
+    const proxyUrl = process.env.HTTPS_PROXY || process.env.HTTP_PROXY;
+    const botConfig: Record<string, unknown> = {};
+    if (proxyUrl) {
+      logger.info({ proxyUrl }, 'Telegram bot using proxy');
+      const agent = new HttpsProxyAgent(proxyUrl);
+      botConfig.client = {
+        baseFetchConfig: {
+          agent,
+        },
+      };
+    }
+
+    const bot = new Bot(token, botConfig);
     bot.api.config.use(autoRetry());
 
     bot.on('message:text', async (ctx) => {
@@ -231,38 +246,61 @@ export class TelegramChannel extends BaseChannel {
 
     this.bot = bot;
 
+    const CONNECT_TIMEOUT_MS = 30_000;
+
     await new Promise<void>((resolve, reject) => {
       let settled = false;
 
-      void bot.start({
-        onStart: async (info) => {
-          logger.info({ bot: info.username }, 'Telegram bot started — long polling active');
-          this.ready = true;
-          await this.registerCommands();
-          if (!settled) {
-            settled = true;
-            resolve();
-          }
-        },
-      }).catch((err: any) => {
+      const timeout = setTimeout(() => {
         if (!settled) {
           settled = true;
-          const message = err?.description || err?.message || String(err);
-          if (err?.error_code === 401) {
-            reject(new Error(`Telegram bot token is invalid. Get a fresh token from @BotFather via /token.\n  Details: ${message}`));
-          } else if (err?.error_code === 404) {
-            reject(new Error(`Telegram bot not found — the token may be wrong or the bot was deleted. Verify with @BotFather.\n  Details: ${message}`));
-          } else if (err?.error_code === 429) {
-            reject(new Error(`Telegram is rate-limiting this bot. Wait a minute and try again.\n  Details: ${message}`));
-          } else if (err?.error_code === 403) {
-            reject(new Error(`Telegram bot lacks permission for this action. Check bot scopes with @BotFather.\n  Details: ${message}`));
-          } else {
-            reject(new Error(`Telegram bot failed to start: ${message}`));
-          }
-          return;
+          reject(
+            new Error(
+              `Telegram bot failed to start within ${CONNECT_TIMEOUT_MS / 1000}s.\n` +
+                'The bot could not connect to Telegram. Check:\n' +
+                '  1. Your network can reach api.telegram.org\n' +
+                (proxyUrl
+                  ? `  2. The proxy at ${proxyUrl} is working and allows Telegram API traffic\n`
+                  : '  2. If you are behind a proxy, set HTTPS_PROXY environment variable\n') +
+                '  3. The bot token is valid (verify with @BotFather)',
+            ),
+          );
         }
-        logger.error({ err: err.message }, 'Telegram bot start loop failed after startup');
-      });
+      }, CONNECT_TIMEOUT_MS);
+
+      void bot
+        .start({
+          onStart: async (info) => {
+            clearTimeout(timeout);
+            logger.info({ bot: info.username }, 'Telegram bot started — long polling active');
+            this.ready = true;
+            await this.registerCommands();
+            if (!settled) {
+              settled = true;
+              resolve();
+            }
+          },
+        })
+        .catch((err: any) => {
+          clearTimeout(timeout);
+          if (!settled) {
+            settled = true;
+            const message = err?.description || err?.message || String(err);
+            if (err?.error_code === 401) {
+              reject(new Error(`Telegram bot token is invalid. Get a fresh token from @BotFather via /token.\n  Details: ${message}`));
+            } else if (err?.error_code === 404) {
+              reject(new Error(`Telegram bot not found — the token may be wrong or the bot was deleted. Verify with @BotFather.\n  Details: ${message}`));
+            } else if (err?.error_code === 429) {
+              reject(new Error(`Telegram is rate-limiting this bot. Wait a minute and try again.\n  Details: ${message}`));
+            } else if (err?.error_code === 403) {
+              reject(new Error(`Telegram bot lacks permission for this action. Check bot scopes with @BotFather.\n  Details: ${message}`));
+            } else {
+              reject(new Error(`Telegram bot failed to start: ${message}`));
+            }
+            return;
+          }
+          logger.error({ err: err.message }, 'Telegram bot start loop failed after startup');
+        });
     });
   }
 
