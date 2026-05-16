@@ -1,3 +1,14 @@
+// Windows: set console code page to UTF-8 to prevent Chinese text garbling
+import { platform } from 'node:os';
+import { execSync } from 'node:child_process';
+if (platform() === 'win32') {
+  try {
+    execSync('chcp 65001', { stdio: 'ignore' });
+  } catch {
+    // non-fatal: console may already be UTF-8 (Windows Terminal)
+  }
+}
+
 import { readFileSync, writeFileSync, existsSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
